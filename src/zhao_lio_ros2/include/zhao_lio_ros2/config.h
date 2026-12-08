@@ -18,6 +18,7 @@ struct NodeConfig {
   double map_autosave_period = 30.0;  // s; <= 0 saves only on exit / service call
   double acc_scale = 1.0;  // raw IMU acc -> m/s^2
   bool publish_tf = true;
+  bool publish_imu_rate_odom = true;  // publish /zhao_lio/odom at full IMU rate (no 10Hz cap)
 };
 
 inline std::string expand_home(const std::string& path) {
@@ -46,14 +47,25 @@ inline NodeConfig load_config(rclcpp::Node& n) {
   p.blind_min = n.declare_parameter<double>("blind_min", p.blind_min);
   p.blind_max = n.declare_parameter<double>("blind_max", p.blind_max);
   p.point_filter_num = static_cast<int>(n.declare_parameter<int64_t>("point_filter_num", p.point_filter_num));
+  p.self_filter_box_en = n.declare_parameter<bool>("self_filter_box_en", p.self_filter_box_en);
+  const auto sf_min = n.declare_parameter<std::vector<double>>("self_filter_min", {-0.45, -0.45, -0.25});
+  const auto sf_max = n.declare_parameter<std::vector<double>>("self_filter_max", {0.45, 0.45, 0.60});
+  if (sf_min.size() != 3 || sf_max.size() != 3) {
+    throw std::invalid_argument("self_filter_min / self_filter_max need 3 values");
+  }
+  p.self_filter_min = Eigen::Vector3d(sf_min[0], sf_min[1], sf_min[2]);
+  p.self_filter_max = Eigen::Vector3d(sf_max[0], sf_max[1], sf_max[2]);
   p.downsample_size = static_cast<float>(n.declare_parameter<double>("downsample_size", p.downsample_size));
   p.downsample_parallel = n.declare_parameter<bool>("downsample_parallel", p.downsample_parallel);
   p.map_resolution = static_cast<float>(n.declare_parameter<double>("map_resolution", p.map_resolution));
   p.map_capacity = static_cast<size_t>(n.declare_parameter<int64_t>("map_capacity", static_cast<int64_t>(p.map_capacity)));
   p.init_map_frames = static_cast<int>(n.declare_parameter<int64_t>("init_map_frames", p.init_map_frames));
+  p.min_map_insert_points = static_cast<int>(n.declare_parameter<int64_t>("min_map_insert_points", p.min_map_insert_points));
+  p.max_valid_vel = n.declare_parameter<double>("max_valid_vel", p.max_valid_vel);
   p.plane_thr = n.declare_parameter<double>("plane_thr", p.plane_thr);
   p.match_s = n.declare_parameter<double>("match_s", p.match_s);
   p.rematch_thr = n.declare_parameter<double>("rematch_thr", p.rematch_thr);
+  p.huber_delta = n.declare_parameter<double>("huber_delta", p.huber_delta);
   p.laser_point_cov = n.declare_parameter<double>("laser_point_cov", p.laser_point_cov);
   p.imu_meas_omg_cov = n.declare_parameter<double>("imu_meas_omg_cov", p.imu_meas_omg_cov);
   p.imu_meas_acc_cov = n.declare_parameter<double>("imu_meas_acc_cov", p.imu_meas_acc_cov);
@@ -62,6 +74,8 @@ inline NodeConfig load_config(rclcpp::Node& n) {
   p.acc_cov = n.declare_parameter<double>("acc_cov", p.acc_cov);
   p.bg_cov = n.declare_parameter<double>("bg_cov", p.bg_cov);
   p.ba_cov = n.declare_parameter<double>("ba_cov", p.ba_cov);
+  p.max_bg = n.declare_parameter<double>("max_bg", p.max_bg);
+  p.max_ba = n.declare_parameter<double>("max_ba", p.max_ba);
   // IMU units: acc_norm is the raw magnitude of 1 g (1.0 for Livox, which reports g).
   p.gravity_norm = n.declare_parameter<double>("gravity_norm", p.gravity_norm);
   const double acc_norm = n.declare_parameter<double>("acc_norm", 1.0);
@@ -70,6 +84,25 @@ inline NodeConfig load_config(rclcpp::Node& n) {
   p.satu_gyro = n.declare_parameter<double>("satu_gyro", 35.0) * 0.99;                    // raw units = rad/s
   p.satu_acc = n.declare_parameter<double>("satu_acc", 3.0) * c.acc_scale * 0.99;          // raw units -> m/s^2
   p.imu_init_num = static_cast<int>(n.declare_parameter<int64_t>("imu_init_num", p.imu_init_num));
+  p.dynamic_init_en = n.declare_parameter<bool>("dynamic_init_en", p.dynamic_init_en);
+  const auto init_bg = n.declare_parameter<std::vector<double>>("init_bg", {0.0, 0.0, 0.0});
+  if (init_bg.size() != 3) throw std::invalid_argument("init_bg needs 3 values");
+  p.init_bg = Eigen::Vector3d(init_bg[0], init_bg[1], init_bg[2]);
+  p.static_init_max_gyro = n.declare_parameter<double>("static_init_max_gyro", p.static_init_max_gyro);
+
+  // 偏心杆臂迁移：物理 IMU 在目标平整 body（大 Yaw 轴心 O）下的安装位姿 (xyz, rpy)
+  p.imu_lever_arm_en = n.declare_parameter<bool>("imu_lever_arm_en", p.imu_lever_arm_en);
+  const auto ib_xyz = n.declare_parameter<std::vector<double>>("imu_in_body_xyz", {0.0, 0.0, 0.0});
+  const auto ib_rpy = n.declare_parameter<std::vector<double>>("imu_in_body_rpy", {0.0, 0.0, 0.0});
+  if (ib_xyz.size() != 3 || ib_rpy.size() != 3) {
+    throw std::invalid_argument("imu_in_body_xyz / imu_in_body_rpy need 3 values");
+  }
+  p.imu_in_body_t = Eigen::Vector3d(ib_xyz[0], ib_xyz[1], ib_xyz[2]);
+  p.imu_in_body_R =
+      (Eigen::AngleAxisd(ib_rpy[2], Eigen::Vector3d::UnitZ()) *
+       Eigen::AngleAxisd(ib_rpy[1], Eigen::Vector3d::UnitY()) *
+       Eigen::AngleAxisd(ib_rpy[0], Eigen::Vector3d::UnitX()))
+          .toRotationMatrix();
 
   p.extrinsic_est_en = n.declare_parameter<bool>("extrinsic_est_en", p.extrinsic_est_en);
   const auto T = n.declare_parameter<std::vector<double>>("extrinsic_T", {0.0, 0.0, 0.0});
@@ -79,6 +112,7 @@ inline NodeConfig load_config(rclcpp::Node& n) {
   p.extrinsic_R << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8];
 
   p.record_pointwise_states = n.declare_parameter<bool>("publish_pointwise_odom", false);
+  c.publish_imu_rate_odom = n.declare_parameter<bool>("publish_imu_rate_odom", c.publish_imu_rate_odom);
   return c;
 }
 

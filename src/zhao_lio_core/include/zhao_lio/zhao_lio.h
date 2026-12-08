@@ -47,7 +47,9 @@ class ZhaoLio {
   int session() const { return session_; }
 
  private:
-  void init_from_imu();
+  bool init_from_imu();
+  void compensate_imus(const std::vector<ImuSample>& raw, const Eigen::Vector3d& bg_body);
+  void clamp_biases();
   void filter_and_downsample(const ScanFrame& scan, FrameTiming& timing);
 
   Params p_;
@@ -57,7 +59,7 @@ class ZhaoLio {
   std::unique_ptr<UpdateStrategy> strategy_;
   std::unique_ptr<tbb::global_control> tbb_limit_;
   VoxelDownsample ds_;
-  std::vector<ImuSample> init_imus_;
+  std::vector<ImuSample> init_imus_, comp_imus_;
   std::vector<LidarPoint> filtered_, down_;
   StrategyOutput strat_out_;
   int map_frames_ = 0;

@@ -81,6 +81,11 @@ Cloud subset(const Cloud& source, const Layout& layout, const std::vector<PointL
   output.is_bigendian = source.is_bigendian;
   output.is_dense = source.is_dense;
   output.height = 1;
+  std::size_t matched = 0;
+  for (PointLabel value : labels) {
+    if (value == label) ++matched;
+  }
+  output.data.reserve(matched * source.point_step);
   for (std::size_t index = 0; index < labels.size(); ++index) {
     if (labels[index] != label) continue;
     const auto record = layout.data(source, index);
@@ -155,6 +160,7 @@ class DynabloxNode : public rclcpp::Node {
     tf_wait_ = declare_parameter<double>("tf_wait", 0.6);
     max_speed_ = declare_parameter<double>("max_pose_speed", 3.0);
     max_angular_speed_ = declare_parameter<double>("max_pose_angular_speed", 3.0);
+    publish_debug_topics_ = declare_parameter<bool>("publish_debug_topics", false);
     if (tf_wait_ <= 0.0 || max_speed_ <= 0.0 || max_angular_speed_ <= 0.0 ||
         !std::isfinite(tf_wait_) || !std::isfinite(max_speed_) || !std::isfinite(max_angular_speed_) ||
         world_frame_.empty() || lidar_frame_.empty()) throw std::invalid_argument("invalid node parameters");
@@ -165,14 +171,16 @@ class DynabloxNode : public rclcpp::Node {
     kept_ = create_publisher<Cloud>("/dynablox/kept", live);
     removed_ = create_publisher<Cloud>("/dynablox/dynamic", live);
     pending_cloud_ = create_publisher<Cloud>("/dynablox/pending", live);
-    scan_ = create_publisher<Cloud>("/dynablox/scan_world", live);
-    static_scan_ = create_publisher<Cloud>("/dynablox/static_world", live);
-    dynamic_scan_ = create_publisher<Cloud>("/dynablox/dynamic_world", live);
-    pending_scan_ = create_publisher<Cloud>("/dynablox/pending_world", live);
-    seeds_ = create_publisher<Cloud>("/dynablox/seeds", live);
-    map_ = create_publisher<Cloud>("/dynablox/static_map", rclcpp::QoS(1).transient_local());
-    free_ = create_publisher<Cloud>("/dynablox/free", rclcpp::QoS(1).transient_local());
-    markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/dynablox/clusters", rclcpp::QoS(1).transient_local());
+    if (publish_debug_topics_) {
+      scan_ = create_publisher<Cloud>("/dynablox/scan_world", live);
+      static_scan_ = create_publisher<Cloud>("/dynablox/static_world", live);
+      dynamic_scan_ = create_publisher<Cloud>("/dynablox/dynamic_world", live);
+      pending_scan_ = create_publisher<Cloud>("/dynablox/pending_world", live);
+      seeds_ = create_publisher<Cloud>("/dynablox/seeds", live);
+      map_ = create_publisher<Cloud>("/dynablox/static_map", rclcpp::QoS(1).transient_local());
+      free_ = create_publisher<Cloud>("/dynablox/free", rclcpp::QoS(1).transient_local());
+      markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/dynablox/clusters", rclcpp::QoS(1).transient_local());
+    }
     status_ = create_publisher<std_msgs::msg::String>("/dynablox/status", 10);
     subscription_ = create_subscription<Cloud>(input, rclcpp::SensorDataQoS().keep_last(5),
         [this](Cloud::ConstSharedPtr message) {
@@ -209,18 +217,22 @@ class DynabloxNode : public rclcpp::Node {
     last_pose_time_ = -1.0;
     last_debug_ = -1.0;
     ++bypasses_;
-    pending_cloud_->publish(cloud);
-    Cloud empty = cloud;
-    empty.height = 1; empty.width = 0; empty.row_step = 0; empty.data.clear();
-    kept_->publish(empty);
-    removed_->publish(empty);
-    auto header = cloud.header;
-    header.frame_id = world_frame_;
-    const auto world_empty = world_cloud({}, header);
-    for (const auto& publisher : {map_, free_, scan_, seeds_, static_scan_, dynamic_scan_, pending_scan_}) {
-      publisher->publish(world_empty);
+    if (pending_cloud_->get_subscription_count() > 0) pending_cloud_->publish(cloud);
+    if (kept_->get_subscription_count() > 0 || removed_->get_subscription_count() > 0) {
+      Cloud empty = cloud;
+      empty.height = 1; empty.width = 0; empty.row_step = 0; empty.data.clear();
+      if (kept_->get_subscription_count() > 0) kept_->publish(empty);
+      if (removed_->get_subscription_count() > 0) removed_->publish(empty);
     }
-    publish_markers({}, header);
+    if (publish_debug_topics_) {
+      auto header = cloud.header;
+      header.frame_id = world_frame_;
+      const auto world_empty = world_cloud({}, header);
+      for (const auto& publisher : {map_, free_, scan_, seeds_, static_scan_, dynamic_scan_, pending_scan_}) {
+        if (publisher && publisher->get_subscription_count() > 0) publisher->publish(world_empty);
+      }
+      if (markers_ && markers_->get_subscription_count() > 0) publish_markers({}, header);
+    }
     publish_status("reason=" + reason + " bypasses=" + std::to_string(bypasses_) + " pending=unclassified");
   }
 
@@ -271,47 +283,72 @@ class DynabloxNode : public rclcpp::Node {
       bypass(cloud, "pose_jump");
       return;
     }
-    std::vector<Vector> points, origins;
-    points.reserve(layout.count); origins.reserve(layout.count);
+    std::vector<Vector> points;
+    points.reserve(layout.count);
     for (std::size_t index = 0; index < layout.count; ++index) {
       const double ratio = duration > 1e-6 ? std::clamp((layout.time(cloud, index) - layout.begin) / duration, 0.0, 1.0) : 0.0;
       const Vector origin = begin.translation() * (1.0 - ratio) + end.translation() * ratio;
-      origins.push_back(origin);
       points.push_back(begin_rotation.slerp(ratio, end_rotation) * layout.point(cloud, index) + origin);
     }
     const auto result = filter_->update(points, end, layout.end);
     last_pose_ = end;
     last_pose_time_ = layout.end;
-    kept_->publish(subset(cloud, layout, result.labels, PointLabel::Static));
-    removed_->publish(subset(cloud, layout, result.labels, PointLabel::Dynamic));
-    pending_cloud_->publish(subset(cloud, layout, result.labels, PointLabel::Unobserved));
-    auto header = cloud.header;
-    header.frame_id = world_frame_;
-    header.stamp = rclcpp::Time(static_cast<int64_t>(layout.end * 1e9));
-    scan_->publish(world_cloud(points, header));
-    std::vector<Vector> stable, moving, pending;
-    for (std::size_t index = 0; index < points.size(); ++index) {
-      if (result.labels[index] == PointLabel::Static) stable.push_back(points[index]);
-      else if (result.labels[index] == PointLabel::Dynamic) moving.push_back(points[index]);
-      else pending.push_back(points[index]);
+    if (kept_->get_subscription_count() > 0) {
+      kept_->publish(subset(cloud, layout, result.labels, PointLabel::Static));
     }
-    static_scan_->publish(world_cloud(stable, header));
-    dynamic_scan_->publish(world_cloud(moving, header));
-    pending_scan_->publish(world_cloud(pending, header));
-    seeds_->publish(world_cloud(result.seeds, header));
-    publish_markers(result.clusters, header);
+    if (removed_->get_subscription_count() > 0) {
+      removed_->publish(subset(cloud, layout, result.labels, PointLabel::Dynamic));
+    }
+    if (pending_cloud_->get_subscription_count() > 0) {
+      pending_cloud_->publish(subset(cloud, layout, result.labels, PointLabel::Unobserved));
+    }
+    std::size_t stable_count = 0, moving_count = 0, pending_count = 0;
+    for (PointLabel label : result.labels) {
+      if (label == PointLabel::Static) ++stable_count;
+      else if (label == PointLabel::Dynamic) ++moving_count;
+      else ++pending_count;
+    }
     std::size_t map_points = 0;
-    if (last_debug_ < 0.0 || layout.end - last_debug_ >= 0.5) {
-      const auto map = filter_->static_map();
-      map_points = map.size();
-      map_->publish(world_cloud(map, header));
-      if (free_->get_subscription_count() > 0) free_->publish(world_cloud(filter_->free_centers(30000), header));
-      last_debug_ = layout.end;
+    if (publish_debug_topics_) {
+      auto header = cloud.header;
+      header.frame_id = world_frame_;
+      header.stamp = rclcpp::Time(static_cast<int64_t>(layout.end * 1e9));
+      if (scan_ && scan_->get_subscription_count() > 0) scan_->publish(world_cloud(points, header));
+      const bool need_static = static_scan_ && static_scan_->get_subscription_count() > 0;
+      const bool need_dynamic = dynamic_scan_ && dynamic_scan_->get_subscription_count() > 0;
+      const bool need_pending = pending_scan_ && pending_scan_->get_subscription_count() > 0;
+      if (need_static || need_dynamic || need_pending) {
+        std::vector<Vector> stable, moving, pending;
+        if (need_static) stable.reserve(stable_count);
+        if (need_dynamic) moving.reserve(moving_count);
+        if (need_pending) pending.reserve(pending_count);
+        for (std::size_t index = 0; index < points.size(); ++index) {
+          if (result.labels[index] == PointLabel::Static) { if (need_static) stable.push_back(points[index]); }
+          else if (result.labels[index] == PointLabel::Dynamic) { if (need_dynamic) moving.push_back(points[index]); }
+          else { if (need_pending) pending.push_back(points[index]); }
+        }
+        if (need_static) static_scan_->publish(world_cloud(stable, header));
+        if (need_dynamic) dynamic_scan_->publish(world_cloud(moving, header));
+        if (need_pending) pending_scan_->publish(world_cloud(pending, header));
+      }
+      if (seeds_ && seeds_->get_subscription_count() > 0) seeds_->publish(world_cloud(result.seeds, header));
+      if (markers_ && markers_->get_subscription_count() > 0) publish_markers(result.clusters, header);
+      if (last_debug_ < 0.0 || layout.end - last_debug_ >= 0.5) {
+        if (map_ && map_->get_subscription_count() > 0) {
+          const auto map = filter_->static_map();
+          map_points = map.size();
+          map_->publish(world_cloud(map, header));
+        }
+        if (free_ && free_->get_subscription_count() > 0) {
+          free_->publish(world_cloud(filter_->free_centers(30000), header));
+        }
+        last_debug_ = layout.end;
+      }
     }
     const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     std::ostringstream status;
-    status << "reason=" << result.reason << " input=" << points.size() << " static=" << stable.size()
-           << " dynamic=" << moving.size() << " pending=" << pending.size() << " seeds=" << result.seeds.size()
+    status << "reason=" << result.reason << " input=" << points.size() << " static=" << stable_count
+           << " dynamic=" << moving_count << " pending=" << pending_count << " seeds=" << result.seeds.size()
            << " blocks=" << result.blocks << " frame=" << result.frame << " clusters=" << result.clusters.size()
            << " map_published_points=" << map_points << " processing_ms=" << elapsed << " queue_ms=" << queue_ms
            << " bypasses=" << bypasses_;
@@ -344,6 +381,7 @@ class DynabloxNode : public rclcpp::Node {
 
   std::string world_frame_, lidar_frame_;
   double tf_wait_, max_speed_, max_angular_speed_;
+  bool publish_debug_topics_ = false;
   double last_received_ = -1.0, last_pose_time_ = -1.0, last_debug_ = -1.0;
   std::size_t bypasses_ = 0;
   Eigen::Isometry3d last_pose_ = Eigen::Isometry3d::Identity();

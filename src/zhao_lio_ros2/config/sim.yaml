@@ -1,0 +1,125 @@
+# zhao_lio Gazebo 仿真建图配置（对齐 rm_9_2 + sim_livox + RMUL 2027 场地）
+#
+# 用法 1（launch 启动，注意带 use_sim_time:=true）：
+#   ros2 launch zhao_lio_ros2 zhao_lio.launch.py config:=sim use_sim_time:=true
+#
+# 用法 2（直接启动节点）：
+#   ros2 run zhao_lio_ros2 zhao_lio_node --ros-args --params-file <install>/share/zhao_lio_ros2/config/sim.yaml
+#
+# 手动触发存图：
+#   ros2 service call /zhao_lio/save_map std_srvs/srv/Trigger          # 前端体素 PCD
+#   ros2 service call /zhao_lio/backend/save_map std_srvs/srv/Trigger  # 后端完整地图包（含回环优化 + ScanContext）
+/**:
+  ros__parameters:
+    use_sim_time: true
+
+    # ---------- 话题与坐标系（与 sim_livox 输出严格一致） ----------
+    lidar_topic: /livox/lidar
+    imu_topic: /livox/imu
+    lidar_type: pointcloud2           # sim_livox 发 PointCloud2（x y z intensity[f32] timestamp[f64]）
+    odom_frame: odom
+    body_frame: body
+    publish_tf: true
+    publish_imu_rate_odom: true
+
+    # ---------- 前端实时地图与 PCD 保存 ----------
+    traj_path: ""
+    timing_csv: ""
+    map_publish_period: 1.0           # s，定时发布 /zhao_lio/map 供 RViz 观察建图进度
+    map_save_dir: ~/zhao_lio_maps/sim # 前端 PCD 目录；退出或调 /zhao_lio/save_map 时落盘
+    map_autosave_period: 30.0         # s，定时覆盖防丢图
+
+    # ---------- 前端 LIO 匹配与体素分辨率（针对 15.6×11.6 m 小场地 + 2 cm 测距噪声） ----------
+    update_strategy: pointwise_prematch
+    num_threads: 0
+    publish_pointwise_odom: false
+
+    blind_min: 0.35                   # 配合下方自车包络盒裁切，保留车外近处矮障
+    blind_max: 40.0                   # 对齐 Mid-360 仿真有效量程
+    point_filter_num: 1               # 仿真单帧 ~11k 点，全保留提升小场地平面约束
+    self_filter_box_en: true          # 在大 Yaw 轴心平整 body 系下剔除小陀螺底盘与展开云台动件
+    self_filter_min: [-0.45, -0.45, -0.25]
+    self_filter_max: [0.45, 0.45, 0.60]
+    downsample_size: 0.10             # m，兼顾桥洞/矮墙细节与 10 Hz 实时性
+    downsample_parallel: false
+    map_resolution: 0.15              # m，约为 2 cm 噪声的 7.5 倍，平面拟合信噪比高且不糊细节
+    map_capacity: 1000000
+    init_map_frames: 2                # 动态旋转上电时 2 帧即可建初图切入点面匹配，避免盲灌重影
+    min_map_insert_points: 50         # 异常/退化帧拒绝写入体素地图，防污染
+    max_valid_vel: 12.0               # m/s，超过此速度视为发散帧拒绝入图
+
+    plane_thr: 0.1
+    match_s: 81.0
+    rematch_thr: 0.1
+    huber_delta: 0.05                 # m，点面残差 > 5cm 自动 Huber 降权，防急转错配拉飞
+
+    # ---------- 噪声协方差与 IMU 标定 ----------
+    laser_point_cov: 0.01
+    imu_meas_omg_cov: 0.01
+    imu_meas_acc_cov: 0.05            # 适度放宽加速度计噪声，吸收大 Yaw 急转切向冲击
+    vel_cov: 20.0
+    omg_cov: 1000.0
+    acc_cov: 500.0
+    bg_cov: 0.0001
+    ba_cov: 0.0001
+    max_bg: 0.2                       # rad/s，陀螺仪零偏幅值护栏
+    max_ba: 1.5                       # m/s²，加速度计零偏幅值护栏
+
+    gravity_norm: 9.81
+    acc_norm: 1.0                     # sim_livox 已将 Gazebo m/s² 除以 9.81，与真机一致报 g
+    check_satu: true
+    satu_gyro: 35.0
+    satu_acc: 3.0
+    imu_init_num: 100                 # 200 Hz 下约 0.5 s 完成重力对齐
+    dynamic_init_en: true             # 允许大 Yaw 旋转时动态上电，绝不把真实转速扣成 bg
+    init_bg: [0.0, 0.0, 0.0]          # 仿真零偏为 0（真机填离线标定值）
+    static_init_max_gyro: 0.15        # 若切回静态模式，转速 > 0.15 rad/s 时自动等待静止
+
+    # ---------- 偏心杆臂迁移 + 内部外参（与 cs_robot_description/urdf/lidar.xacro 严格一致） ----------
+    # 将斜装在边缘的物理 IMU (mid360) 虚拟迁回大 Yaw 旋转轴心 (gimbal_yaw_link, 平整系 O)，
+    # 扣除向心加速度 ω×(ω×r)，并自动成对复合雷达外参 T_{O,L} = T_{O,I} * T_{I,L}。
+    imu_lever_arm_en: true
+    imu_in_body_xyz: [0.221838, -0.223734, 0.201]
+    imu_in_body_rpy: [0.67, 0.0, 0.78]
+    extrinsic_est_en: false
+    extrinsic_T: [0.0, 0.0, 0.03]     # livox_frame 在 imu_frame（mid360）正上方 0.03 m
+    extrinsic_R: [1.0, 0.0, 0.0,
+                  0.0, 1.0, 0.0,
+                  0.0, 0.0, 1.0]
+
+    # ---------- 后端位姿图建图（回环优化 + 生成可重定位地图包） ----------
+    backend.mode: mapping
+    backend.save_dir: ~/zhao_lio_maps/sim_package  # 退出或调 /zhao_lio/backend/save_map 输出 keyframes/clouds/map.pcd
+    backend.traj_path: ""
+    backend.map_frame: map
+
+    # 关键帧策略（适配 RMUL 赛场尺寸与 Mid-360 0.5 s 扫描周期）
+    backend.kf_dist: 0.5
+    backend.kf_angle_deg: 10.0
+    backend.kf_accum_frames: 5        # 10 Hz × 5 帧 = 0.5 s，刚好扫满一轮花瓣
+    backend.kf_voxel: 0.10
+
+    # 里程计与重力因子噪声
+    backend.odom_sigma_t: 0.02
+    backend.odom_sigma_t_per_m: 0.02
+    backend.odom_sigma_r: 0.002
+    backend.odom_sigma_r_per_m: 0.002
+    backend.gravity_sigma: 0.003
+    backend.max_speed: 15.0
+
+    # 观测验收与两层点到面配准（适配小场地）
+    backend.nis_prob: 0.99
+    backend.min_inlier_ratio: 0.3
+    backend.max_rmse: 0.12
+    backend.reg.coarse_resolution: 0.8
+    backend.reg.fine_resolution: 0.25
+    backend.reg.sigma_min: 0.1
+    backend.reg.max_sigma: 0.3
+
+    # 回环检测（小场地收紧范围与时间间隔，ScanContext 覆盖 20 m 赛场）
+    backend.sc.max_range: 20.0
+    backend.loop_enabled: true
+    backend.loop_min_time_gap: 15.0
+    backend.loop_radius: 3.0
+    backend.loop_sc_thr: 0.3
+    backend.loop_nis_prob: 0.9999

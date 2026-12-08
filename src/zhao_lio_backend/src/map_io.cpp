@@ -9,6 +9,7 @@
 
 namespace zhao_lio_backend {
 
+  //加载点云地图
 bool read_pcd(const std::string& path, std::vector<Eigen::Vector3f>& out, std::string* error) {
   auto fail = [&](const std::string& m) { if (error) *error = path + ": " + m; return false; };
   std::ifstream f(path, std::ios::binary);
@@ -79,13 +80,20 @@ bool read_pcd(const std::string& path, std::vector<Eigen::Vector3f>& out, std::s
   return true;
 }
 
+
+//体素滤波
 std::vector<Eigen::Vector3f> voxel_filter(const std::vector<Eigen::Vector3f>& in, float leaf) {
-  struct Acc { Eigen::Vector3f sum = Eigen::Vector3f::Zero(); int n = 0; };
+  struct Acc { 
+    Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+    int n = 0; };
+
   std::unordered_map<uint64_t, Acc> grid;
   grid.reserve(in.size());
   const float inv = 1.0f / leaf;
   constexpr int64_t kOff = int64_t(1) << 20;
   constexpr uint64_t kMask = (uint64_t(1) << 21) - 1;
+
+  
   std::vector<uint64_t> order;
   for (const auto& p : in) {
     const int64_t x = static_cast<int64_t>(std::floor(p.x() * inv)) + kOff;

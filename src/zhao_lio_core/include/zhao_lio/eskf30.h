@@ -5,6 +5,8 @@
 
 #include "zhao_lio/so3.h"
 
+
+//定义了一个30维的状态向量State30，包含了位置、旋转矩阵、LiDAR到IMU的变换矩阵和平移向量、速度、角速度、加速度、重力向量以及IMU的偏置。还定义了一个EskfOptions结构体，用于配置EKF的参数。Eskf30类实现了EKF的预测和更新功能，包括状态预测、协方差预测以及IMU和点云更新。
 namespace zhao_lio {
 
 // Point-LIO "output" state: ω and a are states, IMU is a measurement.
@@ -29,6 +31,8 @@ struct State30 {
   Eigen::Vector3d lidar_to_world(const Eigen::Vector3d& p_lidar) const { return rot * (R_LI * p_lidar + t_LI) + pos; }
 };
 
+
+// 定义ekf的参数的配置结构体 
 struct EskfOptions {
   double laser_point_cov = 0.01;
   double imu_meas_omg_cov = 0.01;
@@ -38,6 +42,7 @@ struct EskfOptions {
   double satu_gyro = 35.0 * 0.99;      // rad/s
   double satu_acc = 3.0 * 9.81 * 0.99; // m/s^2
   bool extrinsic_est = false;
+  double huber_delta = 0.0;  // <= 0 disabled; > 0 IRLS Huber threshold (m)
 };
 
 class Eskf30 {

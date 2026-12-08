@@ -117,7 +117,11 @@ bool Eskf30::update_point(const Eigen::Vector3d& n, double d, const Eigen::Vecto
     H << n.transpose(), p_imu.cross(C).transpose(), Eigen::Matrix<double, 1, 6>::Zero();
   }
   const Vec PHt = P.leftCols<12>() * H.transpose();
-  const double s = H.dot(PHt.head<12>()) + opt_.laser_point_cov;
+  double r_cov = opt_.laser_point_cov;
+  if (opt_.huber_delta > 0.0 && std::abs(r) > opt_.huber_delta) {
+    r_cov *= (std::abs(r) / opt_.huber_delta);
+  }
+  const double s = H.dot(PHt.head<12>()) + r_cov;
   if (s < 1e-12) return false;
   const Vec K = PHt / s;
   x.plus(K * (-r));

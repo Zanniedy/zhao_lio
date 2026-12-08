@@ -8,18 +8,25 @@
 
 namespace zhao_lio_backend {
 
+
+  //位姿图优化，用来缓解漂移，优化位姿图
 namespace {
 
+
+// 鲁棒代价函数 计算huber cost 
 double robust_cost(double s2, double k) {
   if (k <= 0 || s2 <= k * k) return 0.5 * s2;
   return k * std::sqrt(s2) - 0.5 * k * k;
 }
 
+
+//鲁棒的权重计算
 double robust_weight(double s2, double k) {
   if (k <= 0 || s2 <= k * k) return 1.0;
   return k / std::sqrt(s2);
 }
 
+//向稀疏矩阵添加矩阵块
 void add_block(std::vector<Eigen::Triplet<double>>& t, int r0, int c0, const Eigen::MatrixXd& B) {
   for (int r = 0; r < B.rows(); ++r)
     for (int c = 0; c < B.cols(); ++c)
@@ -28,11 +35,15 @@ void add_block(std::vector<Eigen::Triplet<double>>& t, int r0, int c0, const Eig
 
 }  // namespace
 
+
+//清理位姿图
 void PoseGraph::clear() {
   nodes_.clear();
   factors_.clear();
   priors_.clear();
 }
+
+
 
 void PoseGraph::add_node(int id, const Pose& init) { nodes_[id] = init; }
 

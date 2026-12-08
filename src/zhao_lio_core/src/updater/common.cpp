@@ -29,6 +29,7 @@ EskfOptions make_eskf_options(const Params& p) {
   o.bg_cov = p.bg_cov; o.ba_cov = p.ba_cov;
   o.check_satu = p.check_satu; o.satu_gyro = p.satu_gyro; o.satu_acc = p.satu_acc;
   o.extrinsic_est = p.extrinsic_est_en;
+  o.huber_delta = p.huber_delta;
   return o;
 }
 
